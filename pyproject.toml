@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "yt-research-pipeline"
+version = "0.2.0"
+description = "Local YouTube transcript ingestion, agent-verified fact-checking, and topic knowledge-base pipeline."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = [
+    "requests>=2.31.0,<3.0.0",
+    "youtube-transcript-api>=1.2.0,<2.0.0",
+    "yt-dlp>=2024.12.0",
+]
+
+[project.scripts]
+yt-research = "yt_research.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
