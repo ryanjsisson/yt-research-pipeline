@@ -9,7 +9,11 @@ import re
 import shutil
 from typing import Any
 
-from .fetch import fetch_engagement_and_comments, fetch_transcript_and_oembed
+from .fetch import (
+    TranscriptFetchError,
+    fetch_engagement_and_comments,
+    fetch_transcript_and_oembed,
+)
 from .naming import extract_video_id, resolve_unique_slug, slugify_title, slugify_topic
 from .storage import (
     REJECTED_DIR,
@@ -21,6 +25,7 @@ from .storage import (
     video_file_paths,
     write_video_artifacts,
 )
+from .subtitles import infer_metadata_from_filename, parse_subtitle_file
 
 SYNTHESIS_START = "<!-- AGENT_SYNTHESIS_START -->"
 SYNTHESIS_END = "<!-- AGENT_SYNTHESIS_END -->"
@@ -136,6 +141,233 @@ def ingest_video(
         "segments": len(source["segments"]),
         "paragraphs": paragraphs,
         "sections": sections,
+        "comments_fetched": (engagement or {}).get("comments_fetched", 0),
+        "engagement_available": bool((engagement or {}).get("available")),
+    }
+
+
+def ingest_batch(
+    store: LibraryStore,
+    targets: list[str],
+    *,
+    languages: list[str] | None = None,
+    paragraph_seconds: int = 30,
+    analysis_seconds: int = 300,
+    refresh: bool = False,
+    include_comments: bool = True,
+    max_comments: int = 25,
+    max_ip_blocks: int = 3,
+    remaining_out: Path | None = None,
+    on_item: Any = None,
+) -> dict[str, Any]:
+    """Ingest a batch of YouTube URLs/IDs with IP-block circuit-breaker and resumable queue.
+
+    Stops early after `max_ip_blocks` consecutive `ip_blocked` failures (set 0 to disable)
+    and writes all IP-blocked + unprocessed targets to `remaining_out` (defaulting to
+    `library/remaining_urls.txt` when paused early).
+    """
+    store.ensure_dirs()
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for raw in targets:
+        cleaned = raw.strip()
+        if not cleaned:
+            continue
+        try:
+            key = extract_video_id(cleaned)
+        except ValueError:
+            key = cleaned
+        if key not in seen:
+            seen.add(key)
+            deduped.append(cleaned)
+
+    succeeded: list[dict[str, Any]] = []
+    failed: list[dict[str, Any]] = []
+    error_counts: dict[str, int] = {}
+    ip_blocked_targets: list[str] = []
+    remaining: list[str] = []
+    consecutive_ip_blocks = 0
+    paused_on_ip_block = False
+
+    for idx, target in enumerate(deduped):
+        try:
+            res = ingest_video(
+                store,
+                target,
+                languages=languages,
+                paragraph_seconds=paragraph_seconds,
+                analysis_seconds=analysis_seconds,
+                refresh=refresh,
+                include_comments=include_comments,
+                max_comments=max_comments,
+            )
+            consecutive_ip_blocks = 0
+            item = {"ok": True, "input": target, **res}
+            succeeded.append(item)
+            if on_item:
+                on_item(item)
+        except Exception as error:
+            category = error.category if isinstance(error, TranscriptFetchError) else "error"
+            message = str(error)
+            error_counts[category] = error_counts.get(category, 0) + 1
+            item = {
+                "ok": False,
+                "input": target,
+                "category": category,
+                "error_type": type(error).__name__,
+                "error": message,
+            }
+            failed.append(item)
+            if on_item:
+                on_item(item)
+
+            if category == "ip_blocked":
+                ip_blocked_targets.append(target)
+                consecutive_ip_blocks += 1
+                if max_ip_blocks > 0 and consecutive_ip_blocks >= max_ip_blocks:
+                    paused_on_ip_block = True
+                    remaining = deduped[idx + 1 :]
+                    break
+            else:
+                consecutive_ip_blocks = 0
+
+    resumable_items = ip_blocked_targets + remaining
+    saved_remaining_path: Path | None = None
+    if resumable_items and (paused_on_ip_block or remaining_out is not None):
+        out_path = remaining_out.expanduser().resolve() if remaining_out else (store.root / "remaining_urls.txt")
+        header = [
+            f"# Resumable YouTube queue generated {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}",
+            f"# Re-run later with: yt-research ingest --file \"{out_path}\"",
+        ]
+        atomic_write_text(out_path, "\n".join(header + resumable_items) + "\n")
+        saved_remaining_path = out_path
+
+    return {
+        "total": len(deduped),
+        "succeeded": succeeded,
+        "failed": failed,
+        "remaining": remaining,
+        "error_counts": error_counts,
+        "paused_on_ip_block": paused_on_ip_block,
+        "remaining_file": saved_remaining_path,
+    }
+
+
+def import_local_subtitles(
+    store: LibraryStore,
+    subtitle_path: Path,
+    *,
+    video_ref: str | None = None,
+    title: str | None = None,
+    channel: str | None = None,
+    language: str | None = None,
+    language_code: str | None = None,
+    is_generated: bool | None = None,
+    paragraph_seconds: int = 30,
+    analysis_seconds: int = 300,
+    fetch_engagement: bool = False,
+    max_comments: int = 25,
+) -> dict[str, Any]:
+    """Import an authorized local .vtt or .srt subtitle file into library/unverified/."""
+    store.ensure_dirs()
+    path = subtitle_path.expanduser().resolve()
+    if not path.exists() or not path.is_file():
+        raise FileNotFoundError(f"Subtitle file not found: {path}")
+
+    inferred = infer_metadata_from_filename(path)
+    raw_vid = video_ref or inferred.get("video_id")
+    if not raw_vid:
+        raise ValueError(
+            f"Could not infer YouTube video ID from {path.name!r}. "
+            "Pass --video <YouTube URL or 11-char ID> (or include [VIDEO_ID] in the filename)."
+        )
+    vid = extract_video_id(raw_vid)
+    segments = parse_subtitle_file(path)
+
+    resolved_lang_code = (language_code or inferred.get("language_code") or "en").lower()
+    resolved_lang = language or ("English" if resolved_lang_code.startswith("en") else resolved_lang_code)
+    resolved_title = title or inferred.get("title") or vid
+
+    engagement: dict[str, Any] | None = None
+    if fetch_engagement:
+        engagement = fetch_engagement_and_comments(
+            vid,
+            max_comments=max_comments,
+            include_comments=True,
+        )
+        stats = engagement.get("stats") or {}
+        if resolved_title == vid and stats.get("title"):
+            resolved_title = stats["title"]
+        if not channel and stats.get("channel"):
+            channel = stats["channel"]
+
+    source = {
+        "video_id": vid,
+        "url": f"https://www.youtube.com/watch?v={vid}",
+        "title": resolved_title,
+        "channel": channel,
+        "language": resolved_lang,
+        "language_code": resolved_lang_code,
+        "is_generated": is_generated,
+        "fetched_at": datetime.now(timezone.utc).isoformat(),
+        "method": f"local-{path.suffix.lower().lstrip('.')}",
+        "source_file": path.name,
+        "segments": segments,
+    }
+
+    index = store.load_index()
+    existing = index["videos"].get(vid)
+    if existing:
+        slug = existing["slug"]
+        folder = store.entry_folder(existing)
+        status = existing["status"]
+        topic = existing.get("topic")
+        rel_path = existing["rel_path"]
+        ingested_at = existing.get("ingested_at") or datetime.now(timezone.utc).isoformat()
+        verified_at = existing.get("verified_at")
+    else:
+        base_slug = slugify_title(resolved_title, vid)
+        slug = resolve_unique_slug(base_slug, vid, store.existing_slug_map(index))
+        folder = store.unverified_dir / slug
+        status = "unverified"
+        topic = None
+        rel_path = f"{UNVERIFIED_DIR}/{slug}"
+        ingested_at = datetime.now(timezone.utc).isoformat()
+        verified_at = None
+
+    paragraphs, sections, paths = write_video_artifacts(
+        source,
+        folder,
+        slug,
+        paragraph_seconds=paragraph_seconds,
+        analysis_seconds=analysis_seconds,
+        engagement=engagement,
+        preserve_verification=True,
+    )
+
+    entry = {
+        "video_id": vid,
+        "slug": slug,
+        "title": resolved_title,
+        "channel": channel,
+        "url": source["url"],
+        "status": status,
+        "topic": topic,
+        "rel_path": rel_path,
+        "ingested_at": ingested_at,
+        "verified_at": verified_at,
+    }
+    index["videos"][vid] = entry
+    store.save_index(index)
+
+    return {
+        "entry": entry,
+        "folder": folder,
+        "paths": paths,
+        "segments": len(segments),
+        "paragraphs": paragraphs,
+        "sections": sections,
+        "source_file": str(path),
         "comments_fetched": (engagement or {}).get("comments_fetched", 0),
         "engagement_available": bool((engagement or {}).get("available")),
     }

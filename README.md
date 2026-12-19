@@ -82,13 +82,30 @@ yt-research
 yt-research interactive
 ```
 
-#### 2. Direct / batch ingest
+#### 2. Direct / batch ingest (with IP-block circuit-breaker)
 
 ```bash
 yt-research ingest "https://youtu.be/bs81DNsMrnM"
 yt-research ingest --file urls.txt
 yt-research ingest "https://youtu.be/bs81DNsMrnM" --no-comments   # skip yt-dlp metadata/comments for speed
 ```
+
+- Distinguishes **IP blocks** (`IP_BLOCKED`) from **missing captions** (`NO_CAPTIONS`).
+- After 3 consecutive IP-blocked responses (configurable via `--max-ip-blocks N`, or `0` to disable), batch ingest **pauses early** and saves all remaining + blocked URLs to `library/remaining_urls.txt` (or `--remaining-out <file>`) so you can resume later without losing progress.
+
+#### 2b. Import authorized local `.vtt` / `.srt` subtitles
+
+If YouTube blocks transcript scraping from your IP or you already have authorized local captions (e.g., from `yt-dlp --write-auto-subs` or downloaded course captions), import them directly while preserving `video_id` and timestamps:
+
+```bash
+# Single file (explicit video ID / URL)
+yt-research import-subtitles "lecture1.en.vtt" --video "https://youtu.be/bs81DNsMrnM" --title "Lecture 1"
+
+# Single file or whole folder (auto-detects [VIDEO_ID] from yt-dlp filenames like "Title [bs81DNsMrnM].en.vtt")
+yt-research import-subtitles path/to/subtitles_folder/
+```
+
+Imported subtitles land in `library/unverified/<video_slug>/` with `"method": "local-vtt"` / `"local-srt"` and flow into the exact same web app, verification gate, and topic running docs.
 
 #### 3. Check library status
 

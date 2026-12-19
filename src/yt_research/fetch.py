@@ -7,6 +7,45 @@ import sys
 from typing import Any
 
 
+class TranscriptFetchError(RuntimeError):
+    """Typed transcript fetch error separating IP blocks from missing captions."""
+
+    def __init__(self, category: str, message: str, *, video_id: str) -> None:
+        super().__init__(message)
+        self.category = category
+        self.video_id = video_id
+
+
+def classify_transcript_error(error: Exception, video_id: str) -> TranscriptFetchError:
+    """Classify youtube-transcript-api exceptions into concise, actionable categories."""
+    if isinstance(error, TranscriptFetchError):
+        return error
+
+    cls_name = type(error).__name__
+    lower_msg = str(error).lower()
+
+    if cls_name in ("IpBlocked", "RequestBlocked", "TooManyRequests") or "blocking requests from your ip" in lower_msg:
+        return TranscriptFetchError(
+            "ip_blocked",
+            "YouTube blocked transcript requests from this IP (video may still have captions; retry later or import local VTT/SRT).",
+            video_id=video_id,
+        )
+    if cls_name in ("TranscriptsDisabled", "NoTranscriptFound"):
+        return TranscriptFetchError(
+            "no_captions",
+            f"No matching captions available ({cls_name}).",
+            video_id=video_id,
+        )
+    if cls_name in ("VideoUnavailable", "InvalidVideoId", "AgeRestricted", "VideoUnplayable"):
+        return TranscriptFetchError(
+            "video_unavailable",
+            f"Video unavailable for transcript retrieval ({cls_name}).",
+            video_id=video_id,
+        )
+    first_line = str(error).strip().splitlines()[0] if str(error).strip() else cls_name
+    return TranscriptFetchError("fetch_error", f"{cls_name}: {first_line}", video_id=video_id)
+
+
 def fetch_transcript_and_oembed(video_id: str, languages: list[str]) -> dict[str, Any]:
     """Fetch caption segments via youtube-transcript-api and basic title/channel via oEmbed."""
     try:
@@ -24,8 +63,11 @@ def fetch_transcript_and_oembed(video_id: str, languages: list[str]) -> dict[str
 
     url = f"https://www.youtube.com/watch?v={video_id}"
     with BoundedSession() as session:
-        track = YouTubeTranscriptApi(http_client=session).list(video_id).find_transcript(languages)
-        result = track.fetch()
+        try:
+            track = YouTubeTranscriptApi(http_client=session).list(video_id).find_transcript(languages)
+            result = track.fetch()
+        except Exception as error:
+            raise classify_transcript_error(error, video_id) from error
         title, channel = video_id, None
         try:
             response = session.get(

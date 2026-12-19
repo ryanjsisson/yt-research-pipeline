@@ -9,6 +9,8 @@ import sys
 from typing import Any
 
 from .pipeline import (
+    import_local_subtitles,
+    ingest_batch,
     ingest_video,
     migrate_legacy_directory,
     promote_video,
@@ -149,7 +151,33 @@ def build_parser() -> argparse.ArgumentParser:
     p_ingest = sub.add_parser("ingest", help="Download one or more YouTube videos into library/unverified/")
     p_ingest.add_argument("videos", nargs="*", help="YouTube URLs or 11-character video IDs")
     p_ingest.add_argument("--file", type=Path, help="Text file with one YouTube URL/ID per line (# comments ignored)")
+    p_ingest.add_argument(
+        "--max-ip-blocks",
+        type=int,
+        default=3,
+        help="Pause batch after N consecutive IP-block errors (default: 3; 0 disables)",
+    )
+    p_ingest.add_argument(
+        "--remaining-out",
+        type=Path,
+        help="Path to write resumable remaining URLs/IDs when paused or blocked (default: library/remaining_urls.txt)",
+    )
     add_ingest_flags(p_ingest)
+
+    p_import_sub = sub.add_parser(
+        "import-subtitles",
+        help="Import authorized local .vtt or .srt subtitle file(s) preserving video ID and timestamps",
+    )
+    p_import_sub.add_argument("path", type=Path, help="Path to a .vtt/.srt file or directory of subtitle files")
+    p_import_sub.add_argument("--video", help="YouTube URL or 11-char video ID (optional if filename includes [VIDEO_ID])")
+    p_import_sub.add_argument("--title", help="Override video title (default: inferred from filename or video ID)")
+    p_import_sub.add_argument("--channel", help="Optional channel/speaker name")
+    p_import_sub.add_argument("--language", help="Language display name (e.g. English)")
+    p_import_sub.add_argument("--language-code", help="Language code (e.g. en)")
+    p_import_sub.add_argument("--paragraph-seconds", type=int, default=30)
+    p_import_sub.add_argument("--analysis-seconds", type=int, default=300)
+    p_import_sub.add_argument("--fetch-engagement", action="store_true", help="Also fetch views/likes/comments via yt-dlp")
+    p_import_sub.add_argument("--comments-limit", type=int, default=25)
 
     p_interactive = sub.add_parser("interactive", help="Stay open and ingest URLs in a loop")
     add_ingest_flags(p_interactive)
@@ -236,6 +264,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "ingest":
         if args.paragraph_seconds <= 0 or args.analysis_seconds <= 0:
             parser.error("Grouping durations must be positive.")
+        if args.max_ip_blocks < 0:
+            parser.error("--max-ip-blocks must be 0 or greater.")
         targets = list(args.videos)
         if args.file:
             for line in args.file.read_text(encoding="utf-8").splitlines():
@@ -244,10 +274,105 @@ def main(argv: list[str] | None = None) -> int:
                     targets.append(stripped)
         if not targets:
             parser.error("Provide at least one YouTube URL/ID or --file.")
+
+        def _report_item(item: dict[str, Any]) -> None:
+            if item["ok"]:
+                entry = item["entry"]
+                cache_note = " (cached)" if item["reused_cache"] else ""
+                eng_note = (
+                    f"{item['comments_fetched']} comments"
+                    if item["engagement_available"]
+                    else "no engagement"
+                )
+                print(
+                    f"OK: {entry['title']}{cache_note} "
+                    f"[{item['segments']} cues -> {item['paragraphs']}p/{item['sections']}s | {eng_note}]"
+                )
+                print(f"    -> {item['folder'] / item['paths']['transcript'].name}")
+            else:
+                tag = item["category"].upper()
+                print(f"{tag} ({item['input']}): {item['error']}", file=sys.stderr)
+
+        summary = ingest_batch(
+            store,
+            targets,
+            languages=args.languages,
+            paragraph_seconds=args.paragraph_seconds,
+            analysis_seconds=args.analysis_seconds,
+            refresh=args.refresh,
+            include_comments=not args.no_comments,
+            max_comments=args.comments_limit,
+            max_ip_blocks=args.max_ip_blocks,
+            remaining_out=args.remaining_out,
+            on_item=_report_item,
+        )
+
+        if summary["total"] > 1 or summary["paused_on_ip_block"] or summary["failed"]:
+            parts = [f"{len(summary['succeeded'])}/{summary['total']} succeeded"]
+            for cat, count in sorted(summary["error_counts"].items()):
+                parts.append(f"{count} {cat}")
+            if summary["remaining"]:
+                parts.append(f"{len(summary['remaining'])} paused/remaining")
+            print("Summary: " + ", ".join(parts))
+            if summary["paused_on_ip_block"]:
+                print(
+                    f"Paused early after {args.max_ip_blocks} consecutive IP-blocked responses "
+                    "to avoid further rate-limiting.",
+                    file=sys.stderr,
+                )
+            if summary["remaining_file"]:
+                print(f"Resumable queue saved to: {summary['remaining_file']}")
+
+        return 1 if (summary["failed"] or summary["remaining"]) else 0
+
+    if args.command == "import-subtitles":
+        if args.paragraph_seconds <= 0 or args.analysis_seconds <= 0:
+            parser.error("Grouping durations must be positive.")
+        target_path = args.path.expanduser().resolve()
+        if target_path.is_dir():
+            if args.video:
+                parser.error("--video can only be used when importing a single subtitle file.")
+            files = sorted(
+                p for p in target_path.rglob("*") if p.is_file() and p.suffix.lower() in (".vtt", ".srt")
+            )
+            if not files:
+                print(f"No .vtt or .srt files found in {target_path}", file=sys.stderr)
+                return 1
+        elif target_path.is_file():
+            files = [target_path]
+        else:
+            print(f"ERROR: Path not found: {target_path}", file=sys.stderr)
+            return 1
+
         failures = 0
-        for target in targets:
-            if not _ingest_one(store, target, args):
+        imported = 0
+        for sub_file in files:
+            try:
+                res = import_local_subtitles(
+                    store,
+                    sub_file,
+                    video_ref=args.video,
+                    title=args.title if len(files) == 1 else None,
+                    channel=args.channel,
+                    language=args.language,
+                    language_code=args.language_code,
+                    paragraph_seconds=args.paragraph_seconds,
+                    analysis_seconds=args.analysis_seconds,
+                    fetch_engagement=args.fetch_engagement,
+                    max_comments=args.comments_limit,
+                )
+                imported += 1
+                print(
+                    f"IMPORTED: {res['entry']['title']} ({res['entry']['video_id']}) "
+                    f"[{res['segments']} cues -> {res['paragraphs']}p/{res['sections']}s]"
+                )
+                print(f"          -> {res['folder'] / res['paths']['transcript'].name}")
+            except Exception as error:
                 failures += 1
+                print(f"ERROR ({sub_file.name}): {type(error).__name__}: {error}", file=sys.stderr)
+
+        if len(files) > 1 or failures:
+            print(f"Summary: {imported}/{len(files)} imported, {failures} failed")
         return 1 if failures else 0
 
     if args.command == "verify":
