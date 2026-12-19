@@ -46,6 +46,17 @@ Browse your Unverified inbox, Topics, Rejected folder, clickable timestamped tra
   yt-research web
   ```
 
+#### One-click AI Fact-Check & Account Visibility
+
+- The top bar shows **which local CLI account is active** (email, organization, and plan) for `claude` or `codex`, so you always know whether you are using a personal or work account.
+- Click the account badge to open **AI Provider & Account Settings** (saved locally to gitignored `library/config.json`). You can switch between `claude` / `codex`, pick a model (e.g. `sonnet`), or set a separate `CLAUDE_CONFIG_DIR` / `CODEX_HOME` (such as `~/.claude-personal`) to keep a personal login completely isolated from a business account.
+- Click **Run AI Fact-Check** on any video (or **Fact-Check All** in the Unverified Inbox), or run from the CLI:
+  ```bash
+  yt-research whoami
+  yt-research fact-check <video_slug>
+  yt-research fact-check --all-unverified
+  ```
+
 ### Windows Terminal Loop
 
 1. Ensure Python 3.10+ is installed and on `PATH`.

@@ -21,6 +21,7 @@ from .pipeline import (
     reject_video,
     verify_video,
 )
+from .runner import detect_accounts, load_runner_config, run_fact_check, save_runner_config
 from .storage import LibraryStore, atomic_write_text, video_file_paths
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -222,6 +223,14 @@ def make_handler(store: LibraryStore) -> type[BaseHTTPRequestHandler]:
                     self._send_json(HTTPStatus.OK, _build_library_snapshot(store))
                     return
 
+                if path == "/api/config":
+                    cfg = load_runner_config(store)
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {"config": cfg, "accounts": detect_accounts(cfg)},
+                    )
+                    return
+
                 if path.startswith("/api/video/"):
                     ref = unquote(path[len("/api/video/") :]).strip("/")
                     self._send_json(HTTPStatus.OK, _build_video_detail(store, ref))
@@ -371,6 +380,60 @@ def make_handler(store: LibraryStore) -> type[BaseHTTPRequestHandler]:
                         raise ValueError("Missing 'topic'.")
                     doc = _update_topic_synthesis(store, topic, body.get("synthesis", ""))
                     self._send_json(HTTPStatus.OK, {"ok": True, "topic_doc": doc})
+                    return
+
+                if path == "/api/config":
+                    cfg = save_runner_config(store, body)
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {"ok": True, "config": cfg, "accounts": detect_accounts(cfg)},
+                    )
+                    return
+
+                if path == "/api/run-fact-check":
+                    override = {
+                        "provider": body.get("provider"),
+                        "model": body.get("model"),
+                    }
+                    if body.get("all_unverified"):
+                        snap = _build_library_snapshot(store)
+                        targets = [v["video_id"] for v in snap["videos"] if v["status"] == "unverified"]
+                        if not targets:
+                            raise ValueError("No unverified videos to fact-check.")
+                    else:
+                        ref = body.get("video")
+                        if not ref:
+                            raise ValueError("Missing 'video' reference (or set all_unverified: true).")
+                        targets = [ref]
+
+                    results: list[dict[str, Any]] = []
+                    for target in targets:
+                        try:
+                            res = run_fact_check(store, target, config_override=override)
+                            results.append(
+                                {
+                                    "ok": True,
+                                    "video_id": res["entry"]["video_id"],
+                                    "slug": res["entry"]["slug"],
+                                    "title": res["entry"]["title"],
+                                    "status": res["entry"]["status"],
+                                    "topic": res["entry"].get("topic"),
+                                    "account_used": res.get("account_used"),
+                                }
+                            )
+                        except Exception as err:
+                            results.append(
+                                {
+                                    "ok": False,
+                                    "video": target,
+                                    "error": f"{type(err).__name__}: {err}",
+                                }
+                            )
+
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {"results": results, "library": _build_library_snapshot(store)},
+                    )
                     return
 
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown endpoint: {path}"})

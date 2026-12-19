@@ -16,6 +16,7 @@ from .pipeline import (
     reject_video,
     verify_video,
 )
+from .runner import detect_accounts, load_runner_config, run_fact_check
 from .storage import LibraryStore
 from .web import serve_web_app
 
@@ -199,6 +200,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_web.add_argument("--port", type=int, default=8765, help="Preferred port (default: 8765)")
     p_web.add_argument("--no-browser", action="store_true", help="Start server without auto-opening a browser")
 
+    sub.add_parser("whoami", help="Show which local Claude / Codex accounts are currently logged in")
+
+    p_fc = sub.add_parser("fact-check", help="Run the configured local AI CLI to fact-check and promote a video")
+    p_fc.add_argument("video", nargs="?", help="Video ID, URL, or slug (omit with --all-unverified)")
+    p_fc.add_argument("--all-unverified", action="store_true", help="Fact-check every video in library/unverified/")
+    p_fc.add_argument("--provider", choices=["claude", "codex"], help="Override configured provider")
+    p_fc.add_argument("--model", help="Override configured model (e.g. sonnet)")
+
     return parser
 
 
@@ -341,6 +350,45 @@ def main(argv: list[str] | None = None) -> int:
             port=args.port,
             open_browser=not args.no_browser,
         )
+
+    if args.command == "whoami":
+        cfg = load_runner_config(store)
+        info = detect_accounts(cfg)
+        print(f"Active provider: {info['active_provider']} (model: {info['active_model']})")
+        print(f"Active account:  {info['active_account']['account_label']}\n")
+        for prov, details in info["providers"].items():
+            marker = "*" if prov == info["active_provider"] else " "
+            print(f" {marker} {prov}: {details['account_label']}")
+            if details.get("config_dir"):
+                print(f"     profile dir: {details['config_dir']}")
+        return 0
+
+    if args.command == "fact-check":
+        override = {"provider": args.provider, "model": args.model}
+        if args.all_unverified:
+            index = store.load_index()
+            targets = [v["video_id"] for v in index.get("videos", {}).values() if v["status"] == "unverified"]
+            if not targets:
+                print("No unverified videos to fact-check.")
+                return 0
+        elif args.video:
+            targets = [args.video]
+        else:
+            parser.error("Provide a video reference or --all-unverified.")
+
+        failures = 0
+        for target in targets:
+            try:
+                res = run_fact_check(store, target, config_override=override)
+                acc = res["account_used"]["account_label"]
+                print(
+                    f"OK: {res['entry']['slug']} -> {res['entry']['status']} "
+                    f"(topic: {res['entry'].get('topic') or 'n/a'}) | account: {acc}"
+                )
+            except Exception as error:
+                print(f"ERROR ({target}): {type(error).__name__}: {error}", file=sys.stderr)
+                failures += 1
+        return 1 if failures else 0
 
     return 0
 

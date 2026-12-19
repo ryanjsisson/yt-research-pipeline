@@ -419,6 +419,69 @@
     .toast.show { display: block; }
     .toast.ok { border-color: var(--green); }
     .toast.err { border-color: var(--red); }
+
+    /* Account badge & Modal */
+    .account-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      padding: 6px 11px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--text);
+      font-size: 12.5px;
+      cursor: pointer;
+      white-space: nowrap;
+      max-width: 340px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .account-chip:hover { border-color: var(--accent); background: var(--surface-2); }
+    .status-dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; }
+    .status-dot.ok { background: var(--green); }
+    .status-dot.warn { background: var(--amber); }
+    .status-dot.err { background: var(--red); }
+
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(0, 0, 0, 0.65);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      z-index: 1000;
+      padding: 16px;
+    }
+    .modal-backdrop.open { display: flex; }
+    .modal {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      width: 100%;
+      max-width: 600px;
+      max-height: 90vh;
+      overflow-y: auto;
+      padding: 20px 22px;
+      box-shadow: 0 18px 48px rgba(0, 0, 0, 0.6);
+    }
+    .modal-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 14px;
+    }
+    .modal-header h2 { margin: 0; font-size: 17px; }
+    .account-card {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+      margin-bottom: 10px;
+      font-size: 12.5px;
+    }
+    .account-card.active { border-color: var(--accent); background: rgba(88, 166, 255, 0.06); }
+    .hint { font-size: 11.5px; color: var(--text-muted); margin-top: 3px; }
   </style>
 </head>
 <body>
@@ -441,6 +504,10 @@
       </label>
       <button type="submit" class="btn btn-primary" id="ingestBtn">Ingest URL</button>
     </form>
+    <button type="button" class="account-chip" id="accountChip" title="Click to inspect or switch AI provider & account">
+      <span class="status-dot warn" id="accountDot"></span>
+      <span id="accountChipText">Checking AI account...</span>
+    </button>
     <button type="button" class="btn" id="refreshBtn" title="Reload library from disk">Refresh</button>
   </header>
 
@@ -477,7 +544,10 @@
       <div class="list-header">
         <div class="list-header-row">
           <span class="list-title" id="listTitle">Unverified Inbox</span>
-          <button type="button" class="btn btn-sm" id="openTopicDocBtn" style="display:none;">Running Doc</button>
+          <div style="display:flex; gap:6px;">
+            <button type="button" class="btn btn-sm btn-primary" id="runAllBtn" style="display:none;">Fact-Check All</button>
+            <button type="button" class="btn btn-sm" id="openTopicDocBtn" style="display:none;">Running Doc</button>
+          </div>
         </div>
         <input type="text" id="searchInput" class="search-input" placeholder="Filter by title, channel, summary..." />
       </div>
@@ -495,9 +565,62 @@
   <div class="toast" id="toast"></div>
   <datalist id="topicSuggestions"></datalist>
 
+  <div class="modal-backdrop" id="settingsModal">
+    <div class="modal">
+      <div class="modal-header">
+        <h2>AI Provider &amp; Account Settings</h2>
+        <button type="button" class="btn btn-sm" id="closeSettingsBtn">Close</button>
+      </div>
+
+      <div id="detectedAccountsBox" style="margin-bottom:14px;"></div>
+
+      <div class="form-grid">
+        <div class="field">
+          <label>Active Provider</label>
+          <select id="cfgProvider">
+            <option value="claude">Claude CLI (claude)</option>
+            <option value="codex">Codex CLI (codex)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>Model (optional)</label>
+          <input id="cfgModel" type="text" placeholder="e.g. sonnet, opus, or blank for default" />
+        </div>
+      </div>
+
+      <div class="field">
+        <label>Separate Claude Config Dir (optional — e.g. personal profile)</label>
+        <input id="cfgClaudeDir" type="text" placeholder="Leave blank for default (~/.claude)" />
+        <div class="hint">Set a separate folder (like <code>~/.claude-personal</code>) and log in there to keep personal runs separate from a business account.</div>
+      </div>
+
+      <div class="field">
+        <label>Separate Codex Home Dir (optional — e.g. personal profile)</label>
+        <input id="cfgCodexHome" type="text" placeholder="Leave blank for default (~/.codex)" />
+      </div>
+
+      <div class="action-row" style="margin-bottom:14px;">
+        <label class="checkbox-label">
+          <input type="checkbox" id="cfgAutoPromote" checked />
+          Auto-promote passed videos to topic &amp; update running doc
+        </label>
+        <label class="checkbox-label">
+          <input type="checkbox" id="cfgAutoReject" checked />
+          Auto-move failed videos to rejected/
+        </label>
+      </div>
+
+      <div class="action-row">
+        <button type="button" class="btn btn-primary" id="saveSettingsBtn">Save &amp; Re-check Accounts</button>
+      </div>
+    </div>
+  </div>
+
   <script>
     const state = {
       library: null,
+      config: null,
+      accounts: null,
       view: "unverified", // "unverified" | "all" | "rejected" | "topic:<slug>"
       selectedVideoId: null,
       selectedDetail: null,
@@ -535,6 +658,96 @@
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
       return data;
+    }
+
+    async function loadConfig() {
+      const data = await api("/api/config");
+      state.config = data.config;
+      state.accounts = data.accounts;
+      renderAccountChip();
+      renderSettingsModal();
+    }
+
+    function renderAccountChip() {
+      const acc = state.accounts?.active_account;
+      const dot = document.getElementById("accountDot");
+      const text = document.getElementById("accountChipText");
+      if (!acc) return;
+      const prov = state.accounts.active_provider;
+      const model = state.accounts.active_model;
+      if (acc.logged_in) {
+        dot.className = "status-dot ok";
+        text.textContent = `${prov} (${model}) · ${acc.account_label}`;
+      } else {
+        dot.className = "status-dot err";
+        text.textContent = `${prov}: ${acc.account_label}`;
+      }
+    }
+
+    function renderSettingsModal() {
+      if (!state.config || !state.accounts) return;
+      document.getElementById("cfgProvider").value = state.config.provider;
+      document.getElementById("cfgModel").value = state.config.model || "";
+      document.getElementById("cfgClaudeDir").value = state.config.claude_config_dir || "";
+      document.getElementById("cfgCodexHome").value = state.config.codex_home || "";
+      document.getElementById("cfgAutoPromote").checked = !!state.config.auto_promote;
+      document.getElementById("cfgAutoReject").checked = !!state.config.auto_reject;
+
+      const box = document.getElementById("detectedAccountsBox");
+      const providers = state.accounts.providers || {};
+      box.innerHTML = Object.values(providers).map(p => {
+        const isActive = p.provider === state.config.provider;
+        const badge = p.logged_in
+          ? `<span class="pill pill-passed">Logged In</span>`
+          : `<span class="pill pill-failed">Not Logged In</span>`;
+        const activeTag = isActive ? `<span class="pill pill-topic">Active</span>` : "";
+        return `
+          <div class="account-card ${isActive ? "active" : ""}">
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:4px;">
+              <strong>${escapeHtml(p.provider.toUpperCase())} CLI</strong>
+              <div style="display:flex; gap:6px;">${activeTag}${badge}</div>
+            </div>
+            <div>Account: <strong>${escapeHtml(p.account_label)}</strong></div>
+            ${p.config_dir ? `<div style="color:var(--text-muted); font-family:var(--mono); font-size:11px; margin-top:2px;">Profile dir: ${escapeHtml(p.config_dir)}</div>` : ""}
+          </div>
+        `;
+      }).join("");
+    }
+
+    async function runAiFactCheck(videoIdOrAll, btnEl) {
+      const acc = state.accounts?.active_account;
+      if (!acc || !acc.logged_in) {
+        showToast("No logged-in AI account for active provider. Check Settings.", "err");
+        document.getElementById("settingsModal").classList.add("open");
+        return;
+      }
+      const origText = btnEl.textContent;
+      btnEl.disabled = true;
+      btnEl.textContent = "Fact-checking...";
+      try {
+        const payload = videoIdOrAll === "__ALL__" ? { all_unverified: true } : { video: videoIdOrAll };
+        const res = await api("/api/run-fact-check", { method: "POST", body: JSON.stringify(payload) });
+        state.library = res.library;
+        const okItems = res.results.filter(r => r.ok);
+        const failItems = res.results.filter(r => !r.ok);
+        if (okItems.length && !failItems.length) {
+          const first = okItems[0];
+          const msg = okItems.length === 1
+            ? `${first.title}: ${first.status.toUpperCase()}${first.topic ? ` -> ${first.topic}` : ""}`
+            : `Fact-checked ${okItems.length} videos!`;
+          showToast(msg, "ok");
+        } else if (okItems.length) {
+          showToast(`Completed ${okItems.length}, failed ${failItems.length}: ${failItems[0].error}`, "err");
+        } else {
+          showToast(failItems[0]?.error || "Fact-check failed", "err");
+        }
+        await loadLibrary(true);
+      } catch (err) {
+        showToast(err.message, "err");
+      } finally {
+        btnEl.disabled = false;
+        btnEl.textContent = origText;
+      }
     }
 
     async function loadLibrary(keepSelection = true) {
@@ -624,19 +837,24 @@
     function renderVideoList() {
       const titleEl = document.getElementById("listTitle");
       const topicBtn = document.getElementById("openTopicDocBtn");
+      const runAllBtn = document.getElementById("runAllBtn");
       if (state.view === "unverified") {
         titleEl.textContent = "Unverified Inbox";
         topicBtn.style.display = "none";
+        runAllBtn.style.display = (state.library?.counts?.unverified || 0) > 0 ? "inline-flex" : "none";
       } else if (state.view === "all") {
         titleEl.textContent = "All Videos";
         topicBtn.style.display = "none";
+        runAllBtn.style.display = "none";
       } else if (state.view === "rejected") {
         titleEl.textContent = "Rejected";
         topicBtn.style.display = "none";
+        runAllBtn.style.display = "none";
       } else if (state.view.startsWith("topic:")) {
         const slug = state.view.slice(6);
         titleEl.textContent = slug.replace(/_/g, " ").replace(/\b\w/g, c => c.toUpperCase());
         topicBtn.style.display = "inline-flex";
+        runAllBtn.style.display = "none";
         topicBtn.onclick = () => {
           state.selectedVideoId = null;
           renderVideoList();
@@ -787,6 +1005,7 @@
             ${stats.upload_date ? `<span>· Uploaded ${escapeHtml(stats.upload_date)}</span>` : ""}
             ${typeof stats.view_count === "number" ? `<span>· ${fmtNum(stats.view_count)} views</span>` : ""}
             ${typeof stats.like_count === "number" ? `<span>· ${fmtNum(stats.like_count)} likes</span>` : ""}
+            <button type="button" class="btn btn-sm btn-primary" id="runOneFactCheckBtn">Run AI Fact-Check</button>
             <a class="btn btn-sm" href="${escapeHtml(entry.url)}" target="_blank" rel="noreferrer">Watch on YouTube</a>
           </div>
         </div>
@@ -807,6 +1026,13 @@
           renderVideoDetail();
         });
       });
+
+      const runOneBtn = document.getElementById("runOneFactCheckBtn");
+      if (runOneBtn) {
+        const accLabel = state.accounts?.active_account?.account_label || "";
+        if (accLabel) runOneBtn.title = `Uses ${state.accounts.active_provider} (${state.accounts.active_model}) · ${accLabel}`;
+        runOneBtn.onclick = () => runAiFactCheck(d.video_id, runOneBtn);
+      }
 
       const body = document.getElementById("tabBody");
       if (state.activeTab === "verify") renderVerifyTab(body, d);
@@ -1097,7 +1323,48 @@
     });
 
     document.getElementById("refreshBtn").addEventListener("click", () => {
-      loadLibrary(true).then(() => showToast("Refreshed from disk"));
+      Promise.all([loadLibrary(true), loadConfig()]).then(() => showToast("Refreshed from disk"));
+    });
+
+    document.getElementById("accountChip").addEventListener("click", () => {
+      loadConfig().then(() => document.getElementById("settingsModal").classList.add("open"));
+    });
+
+    document.getElementById("closeSettingsBtn").addEventListener("click", () => {
+      document.getElementById("settingsModal").classList.remove("open");
+    });
+
+    document.getElementById("settingsModal").addEventListener("click", e => {
+      if (e.target.id === "settingsModal") {
+        document.getElementById("settingsModal").classList.remove("open");
+      }
+    });
+
+    document.getElementById("saveSettingsBtn").addEventListener("click", async () => {
+      try {
+        const data = await api("/api/config", {
+          method: "POST",
+          body: JSON.stringify({
+            provider: document.getElementById("cfgProvider").value,
+            model: document.getElementById("cfgModel").value.trim(),
+            claude_config_dir: document.getElementById("cfgClaudeDir").value.trim(),
+            codex_home: document.getElementById("cfgCodexHome").value.trim(),
+            auto_promote: document.getElementById("cfgAutoPromote").checked,
+            auto_reject: document.getElementById("cfgAutoReject").checked,
+          }),
+        });
+        state.config = data.config;
+        state.accounts = data.accounts;
+        renderAccountChip();
+        renderSettingsModal();
+        showToast("Saved provider settings");
+      } catch (err) {
+        showToast(err.message, "err");
+      }
+    });
+
+    document.getElementById("runAllBtn").addEventListener("click", e => {
+      runAiFactCheck("__ALL__", e.currentTarget);
     });
 
     document.getElementById("ingestForm").addEventListener("submit", async e => {
@@ -1143,7 +1410,7 @@
       }
     });
 
-    loadLibrary(false).catch(err => showToast(err.message, "err"));
+    Promise.all([loadLibrary(false), loadConfig()]).catch(err => showToast(err.message, "err"));
   </script>
 </body>
 </html>
