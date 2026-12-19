@@ -17,6 +17,7 @@ from .pipeline import (
     verify_video,
 )
 from .storage import LibraryStore
+from .web import serve_web_app
 
 
 def default_library_dir() -> Path:
@@ -193,6 +194,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_migrate.add_argument("--fetch-engagement", action="store_true", help="Also fetch views/likes/comments via yt-dlp")
     p_migrate.add_argument("--comments-limit", type=int, default=25)
 
+    p_web = sub.add_parser("web", help="Launch the local HTML web app for browsing, ingesting, and verifying")
+    p_web.add_argument("--host", default="127.0.0.1", help="Bind address (default: 127.0.0.1)")
+    p_web.add_argument("--port", type=int, default=8765, help="Preferred port (default: 8765)")
+    p_web.add_argument("--no-browser", action="store_true", help="Start server without auto-opening a browser")
+
     return parser
 
 
@@ -327,6 +333,14 @@ def main(argv: list[str] | None = None) -> int:
         for entry in migrated:
             print(f"  - {entry['slug']} ({entry['video_id']})")
         return 0
+
+    if args.command == "web":
+        return serve_web_app(
+            store,
+            host=args.host,
+            port=args.port,
+            open_browser=not args.no_browser,
+        )
 
     return 0
 

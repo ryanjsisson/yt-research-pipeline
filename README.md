@@ -36,7 +36,17 @@ library/                           # Gitignored local research library
 
 ## Quick Start
 
-### Windows (double-click interactive loop)
+### Local Web App (recommended)
+
+Browse your Unverified inbox, Topics, Rejected folder, clickable timestamped transcripts, views & top comments, and Topic Running Docs in a local browser UI (runs strictly on `127.0.0.1`, zero external frameworks):
+
+- **Windows:** Double-click **`Open Research App.cmd`**
+- **CLI (any OS):**
+  ```bash
+  yt-research web
+  ```
+
+### Windows Terminal Loop
 
 1. Ensure Python 3.10+ is installed and on `PATH`.
 2. Double-click **`Download Transcript.cmd`**.
